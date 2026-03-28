@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//d/code/ai/clipping/clipping-server/src/main/java/com/clipping/model/entity/**)",
+      "Read(//d/code/ai/clipping/clipping-server/src/main/java/com/clipping/config/**)"
+    ]
+  }
+}
