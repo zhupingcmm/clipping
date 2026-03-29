@@ -691,7 +691,307 @@ clipping-web/
 
 ---
 
-## 10. 安全设计
+## 10. Service 层调用链
+
+本节描述系统中四条主要业务调用链，每一步包含：入参、出参、设计说明。
+
+**图例：**
+
+| 标记 | 含义 |
+|------|------|
+| `[LLM: Whisper-1]` | 调用 OpenAI Whisper 语音转文字模型（远程 API，按时长计费） |
+| `[LLM: GPT-4o]` | 调用 OpenAI GPT-4o 大语言模型（远程 API，按 token 计费） |
+| `[LOCAL: FFmpeg]` | 调用本地 FFmpeg 进程（命令行工具，无网络，无费用） |
+| `[LOCAL: ffprobe]` | 调用本地 ffprobe 进程（视频元数据探测，无网络，无费用） |
+| `[LOCAL: DB]` | 读写本地 PostgreSQL 数据库（无网络，无费用） |
+
+---
+
+### 10.1 视频上传链
+
+**触发:** `POST /api/projects/{pid}/videos`
+
+```
+VideoController.upload(projectId, MultipartFile)
+  └─► VideoService.upload(projectId, file)
+        ├─ 1. 存储文件到磁盘
+        │     入参: MultipartFile（原始文件名、字节流）
+        │     出参: 本地绝对路径 (uploads/{projectId}/{uuid}.{ext})
+        │     设计: UUID 重命名避免文件名冲突和路径遍历风险
+        │
+        ├─ 2. 写 SourceVideo 记录到 DB（状态: UPLOADED）
+        │     入参: projectId, filePath, fileSize, originalName
+        │     出参: SourceVideo.id（后续所有操作的锚点）
+        │
+        ├─ 3. 返回 VideoUploadResponse 给前端（不等分析完成）
+        │     出参: id, filePath, status=UPLOADED, hasTranscript=false
+        │
+        └─ 4. [异步] VideoService.analyzeAsync(videoId, filePath)
+              └─► [LOCAL: ffprobe] FfprobeAnalyzer.analyze(filePath)
+                    入参: 本地视频文件路径
+                    出参: Map<duration, width, height, fps, videoCodec, formatName>
+                    设计: ffprobe -print_format json，进程隔离，崩溃不影响主线程
+              └─ [LOCAL: DB] 回写 SourceVideo（状态: ANALYZING → ANALYZED）
+                    入参: 上述 Map
+                    出参: duration_ms, width, height, fps, codec, format 写入 DB
+                    设计: 失败置为 ERROR，前端可轮询状态重试
+```
+
+**为什么这样设计：**
+文件保存是同步的（前端需要立即拿到 videoId），元数据分析是异步的（ffprobe 可能耗时数秒），两者解耦让上传接口响应始终在 200ms 内返回。
+
+---
+
+### 10.2 AI 导演链（核心）
+
+**触发:** 前端分步手动触发，或调用 `AiDirectorService.processProject()` 一键全流程
+
+```
+AiDirectorService.processProject(projectId)
+  │
+  ├─ Step 1: [for each videoId] TranscriptionService.transcribe(videoId)
+  │   │   入参: videoId → 查出 SourceVideo.filePath, durationMs
+  │   │
+  │   ├─ 1a. [LOCAL: FFmpeg] FfmpegExecutor（提取音频 MP3）
+  │   │       入参: 视频路径, temp/audio_{videoId}_{ts}.mp3
+  │   │       命令: ffmpeg -i {video} -vn -acodec libmp3lame -q:a 2 {mp3}
+  │   │       出参: temp MP3 文件路径
+  │   │       设计: MP3 VBR q:a=2 约 190kbps，平衡音质与文件大小；转录完成后立即删除临时文件
+  │   │
+  │   ├─ 1b. [LLM: Whisper-1] OpenAiClient.transcribeAudio(audioFile)
+  │   │       入参: MP3 文件 + language=zh
+  │   │       出参: verbose_json { "text": "...", "segments": [{"start", "end", "text"}] }
+  │   │       设计: verbose_json 格式同时返回全文和时间戳，一次请求满足字幕和转录两个需求
+  │   │
+  │   ├─ 1c. [LOCAL] 解析响应 → 生成 SRT
+  │   │       入参: segments 数组
+  │   │       出参: SRT 字符串（HH:MM:SS,mmm --> HH:MM:SS,mmm\n文本）
+  │   │
+  │   └─ 1d. [LOCAL: DB] 持久化
+  │           入参: transcript（全文）、transcriptSrt（SRT）
+  │           出参: SourceVideo.transcript + transcriptSrt 写入 DB
+  │           设计: 后续 GPT 调用均从 DB 读取，避免重复调用 Whisper
+  │
+  ├─ Step 2: ContentAnalysisService.detectHighlights(projectId)
+  │   │   前提: Step 1 必须先完成（无 transcript 的视频自动跳过）
+  │   │   入参: projectId → 查出所有 SourceVideo.transcript + durationMs
+  │   │
+  │   ├─ 2a. [LOCAL] 组装 userPrompt
+  │   │       入参: transcript 文本 + durationMs
+  │   │       出参: "Video transcript:\n{text}\n\nVideo duration: {ms} ms"
+  │   │
+  │   ├─ 2b. [LLM: GPT-4o] OpenAiClient.chatComplete(HIGHLIGHT_SYSTEM_PROMPT, userPrompt)
+  │   │       System: 扮演专业视频编辑，只返回 JSON 数组，不附加任何解释
+  │   │       出参: [{"start_ms":3000,"end_ms":18000,"score":0.92,"reason":"..."}]
+  │   │       规则: 3-8 个片段，每段 5-60 秒，score 越高越精彩
+  │   │       设计: 要求模型只输出 JSON（no additional text），并在解析前剥离 markdown code fence
+  │   │
+  │   └─ 2c. [LOCAL: DB] 解析 + 持久化 VideoSegment
+  │           入参: JSON 数组
+  │           出参: VideoSegment { sourceVideoId, startMs, endMs, type=HIGHLIGHT,
+  │                               score, label=reason, selected=false, sortOrder=i }
+  │           设计: selected=false，由用户在 Timeline 手动确认；sortOrder 保留 GPT 推荐排序
+  │
+  ├─ Step 3: BgmMatchingService.suggestBgm(projectId)
+  │   │   入参: projectId → 汇总所有有效 transcript
+  │   │
+  │   ├─ 3a. [LLM: GPT-4o] OpenAiClient.chatComplete(MOOD_SYSTEM_PROMPT, transcript)
+  │   │       System: 扮演音乐监督，只返回 JSON 对象
+  │   │       出参: {"mood":"energetic","genre":"electronic"}
+  │   │       mood 选项: happy/sad/energetic/calm/romantic/tense/inspirational/funny/dramatic
+  │   │       genre 选项: pop/electronic/classical/jazz/rock/folk/ambient/hip-hop/cinematic
+  │   │       设计: GPT 不直接返回歌曲，只返回语义标签，再用标签查本地库，避免版权和幻觉问题
+  │   │
+  │   ├─ 3b. [LOCAL: DB] BgmTrackRepository 查询（优先级: mood+genre > mood > genre）
+  │   │       入参: mood, genre
+  │   │       出参: List<BgmTrack>（最多 5 条）
+  │   │
+  │   └─ 3c. [LOCAL: DB] 兜底: 无匹配时返回所有 isRoyaltyFree=true 的曲目（limit 5）
+  │           设计: 保证始终有返回，不让用户看到空列表
+  │
+  └─ Step 4: CoverSelectionService.selectCover(projectId)
+        入参: projectId → 取第一个 SourceVideo.filePath + durationMs
+        │
+        ├─ 4a. [LOCAL] 计算时间戳 = durationMs / 3（跳过片头黑屏）
+        │
+        └─ 4b. [LOCAL: FFmpeg] FfmpegExecutor（提取单帧 JPEG）
+                命令: ffmpeg -ss {ts} -i {video} -frames:v 1 -q:v 2 {cover.jpg}
+                入参: 视频路径, 时间戳, processed/project_{id}/cover_{ts}.jpg
+                出参: 封面绝对路径
+                设计: 1/3 处通常已进入正片内容，-q:v 2 高质量 JPEG；
+                      未来可替换为 GPT-4o Vision 多候选帧评分
+```
+
+**为什么这样设计：**
+
+- 转录是唯一的强依赖前置步骤，其余三步互相独立，任一失败不阻断其他步骤
+- transcript 存入 DB 而非内存传递，天然支持单步重试和断点续跑
+- GPT 只做"语义判断"，不直接操作文件——高光检测返回时间戳、BGM 推荐返回标签，实际的文件操作全部由 FFmpeg 完成
+
+---
+
+### 10.3 视频渲染链
+
+**触发:** `VideoProcessingService.processProject(projectId)` 或 `renderForPlatform()`
+
+```
+VideoProcessingService.processProject(projectId)
+  │   入参: projectId
+  │   前提: VideoSegment.selected=true 的片段必须存在
+  │
+  ├─ Step 1: [LOCAL: DB] ClippingService.clipSegments(projectId, segmentIds)
+  │   │   入参: projectId, 有序 segmentId 列表
+  │   │         → 查 VideoSegment(startMs, endMs, sourceVideoId)
+  │   │         → 查 SourceVideo.filePath
+  │   │
+  │   ├─ 1a. [LOCAL: FFmpeg] 逐段提取（stream copy，不重编码）
+  │   │       命令: ffmpeg -ss {start} -i {src} -t {duration} -c copy {clip_i.mp4}
+  │   │       出参: temp/clip_{projectId}_{ts}/clip_{i}.mp4
+  │   │       设计: input-side seeking（-ss 在 -i 之前）速度最快，精度在关键帧级别（足够）
+  │   │
+  │   └─ 1b. [LOCAL: FFmpeg] concat demuxer 合并（stream copy）
+  │           命令: ffmpeg -f concat -safe 0 -i list.txt -c copy {clipped.mp4}
+  │           出参: processed/project_{id}/clipped_{ts}.mp4
+  │           设计: stream copy 无损拼接，速度快；适合此处因后续步骤会重编码
+  │
+  ├─ Step 2: TransitionService.addTransitions([clippedPath], "fade")
+  │   │   入参: clip 路径列表, 转场类型（默认 fade）
+  │   │
+  │   ├─ 2a. [LOCAL: ffprobe] 探测每段时长
+  │   │       出参: List<Double> durations（秒）
+  │   │
+  │   ├─ 2b. [LOCAL: FFmpeg] xfade filter_complex（0.5 秒淡变）
+  │   │       计算 offset_n = Σ(duration_0..n-1) - n × 0.5
+  │   │       命令: [0:v][1:v]xfade=transition=fade:duration=0.5:offset={off}[v01];...
+  │   │       视频: 逐段 xfade 链式连接；音频: concat filter 直接拼接
+  │   │       出参: temp/transition_{ts}.mp4
+  │   │
+  │   └─ 2c. [LOCAL: FFmpeg] 兜底: xfade 失败则退回 concat demuxer（无转场）
+  │           设计: FFmpeg < 4.3 不支持 xfade，降级保证不崩溃
+  │
+  ├─ Step 3: SubtitleService.burnSubtitles(videoPath, srtContent)
+  │   │   入参: 视频路径, 合并后 SRT 字符串（时间戳已按累计偏移调整）
+  │   │         SRT 由 VideoProcessingService.buildCombinedSrt() 构建：
+  │   │         拼接各片段 transcript，时间戳从 0 开始累加
+  │   │
+  │   ├─ 3a. [LOCAL] 写临时 SRT 文件
+  │   │
+  │   └─ 3b. [LOCAL: FFmpeg] subtitles filter 硬字幕烧录
+  │           命令: ffmpeg -i {video} -vf subtitles={srt} -c:a copy {output.mp4}
+  │           出参: temp/{base}_subtitled.mp4
+  │           设计: 硬字幕（烧录进像素）无需播放器支持，社媒平台通用；
+  │                 跳过条件：所有选中片段均无 transcript
+  │
+  ├─ Step 4: AudioMixingService.mixBgm(videoPath, bgmPath, volume=0.2)
+  │   │   入参: 视频路径, BGM 文件路径, 音量系数（默认 0.2）
+  │   │
+  │   └─ [LOCAL: FFmpeg] amix filter（人声全量 + BGM 20%）
+  │           filter: [1:a]volume=0.20,aloop=loop=-1:size=MAX[bgm];
+  │                   [0:a][bgm]amix=inputs=2:duration=first:normalize=0[aout]
+  │           命令: -map 0:v -map [aout] -c:v copy -c:a aac -b:a 192k
+  │           出参: temp/bgm_{ts}.mp4
+  │           设计: aloop 让短 BGM 循环填满视频时长；normalize=0 保持人声响度不变；
+  │                 跳过条件：BGM 库为空
+  │
+  └─ Step 5: [for each Platform] PlatformAdaptationService.adaptForPlatform(videoPath, platform)
+        入参: 视频路径, Platform 枚举
+        分辨率映射:
+          BILIBILI   → 1920×1080（16:9 横屏）
+          XIAOHONGSHU→ 1080×1440（3:4 竖屏）
+          其余平台   → 1080×1920（9:16 竖屏）
+        │
+        ├─ [LOCAL: FFmpeg] scale+pad filter（保持原比例，黑边填充）
+        │   filter: scale={W}:{H}:force_original_aspect_ratio=decrease,
+        │           pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:black
+        │   命令: -c:v libx264 -crf 18 -preset fast -c:a aac -b:a 192k
+        │   出参: temp/adapted_{platform}_{ts}.mp4
+        │   设计: scale 先缩放不裁剪，pad 再补黑边，确保内容完整不变形；
+        │         CRF 18 高质量，preset fast 速度优先
+        │
+        └─ [LOCAL: DB] 保存 OutputVideo 记录（projectId, platform, filePath）
+```
+
+**为什么这样设计：**
+
+- 每步输出路径传给下一步作为输入，形成"管道"——中间产物均为文件，崩溃可从任意步骤重新开始
+- 拼接和转场尽量 stream copy（快），只在"需要修改像素"的步骤（字幕、平台适配）才重编码
+- 平台适配用 scale+pad 而非 crop，确保内容不被截断——用户拍摄的画面比平台要求窄时也能完整展示
+
+---
+
+### 10.4 文案生成链
+
+**触发:** `POST /api/ai/generate-metadata/{projectId}?platform=DOUYIN`
+
+```
+AiDirectorController.generateMetadata(projectId, platform)
+  └─► AiDirectorService.generateMetadata(projectId, platform)
+        ├─ title  ← ContentAnalysisService.generateTitle(projectId, platform)
+        ├─ desc   ← ContentAnalysisService.generateDescription(projectId, platform)
+        └─ tags   ← ContentAnalysisService.generateTags(projectId, platform)
+              │   （三次调用，每次内部均调用同一个私有方法 generateMetadata()）
+              │
+              └─► ContentAnalysisService.generateMetadata(projectId, platform)  [私有]
+                    ├─ [LOCAL: DB] aggregateTranscript(projectId)
+                    │   入参: projectId → 查所有 SourceVideo.transcript
+                    │   出参: 拼接后全文字符串
+                    │   设计: 多视频项目将所有转录拼接，让 GPT 感知完整内容
+                    │
+                    └─► [LLM: GPT-4o] OpenAiClient.chatComplete(METADATA_SYSTEM_PROMPT, userPrompt)
+                            userPrompt: "Platform: {DOUYIN}\nTranscript:\n{text}"
+                            出参: {"title":"...","description":"...","tags":["..."]}
+                            平台规则内嵌 System Prompt:
+                              DOUYIN     → title≤30字, desc≤200字, 5-10 热门标签
+                              BILIBILI   → title≤80字, desc≤500字, 5-10 标签
+                              KUAISHOU   → title≤30字, desc≤150字, 5-8 标签
+                              XIAOHONGSHU→ title≤30字含emoji, desc≤500字, 8-15 个#标签
+                              WECHAT     → title≤30字, desc≤200字, 5-8 标签
+                            设计: 平台差异化规则在 System Prompt 中声明，单次请求生成三个字段，
+                                  减少 API 调用次数；title/desc/tags 拆分为三个独立方法对外暴露，
+                                  便于前端按需单独获取
+```
+
+**注意：当前 generateTitle / generateDescription / generateTags 三次调用会各触发一次 GPT 请求（每次各调一遍 generateMetadata 私有方法），存在重复调用的浪费。这是已知设计债务，可优化为一次调用缓存结果。**
+
+---
+
+### 10.5 调用链全局关系图
+
+```
+图例: ══► 调用大模型(LLM)    ──► 调用本地工具/DB
+
+用户上传视频
+    │
+    ▼
+VideoService.upload ──[async]──► VideoService.analyzeAsync ──► [LOCAL: ffprobe] FfprobeAnalyzer
+    │ 返回 videoId
+    │
+    ▼ (用户触发)
+TranscriptionService.transcribe ──► [LOCAL: FFmpeg] 提取MP3 ══► [LLM: Whisper-1]
+    │ transcript + SRT 写 DB
+    │
+    ├══► [LLM: GPT-4o] ContentAnalysisService.detectHighlights ──► [LOCAL: DB] VideoSegment
+    │
+    ├══► [LLM: GPT-4o] BgmMatchingService.suggestBgm ──► [LOCAL: DB] BgmTrackRepository
+    │
+    ├──► [LOCAL: FFmpeg] CoverSelectionService.selectCover（截帧，无 LLM）
+    │
+    └══► [LLM: GPT-4o] ContentAnalysisService.generateMetadata ──► 标题/描述/标签
+
+用户在 Timeline 选中片段后（全程无 LLM，纯本地处理）
+    │
+    ▼
+VideoProcessingService.processProject
+    ├── [LOCAL: FFmpeg] ClippingService（stream copy 剪切）
+    ├── [LOCAL: FFmpeg] TransitionService（xfade 转场）
+    ├── [LOCAL: FFmpeg] SubtitleService（subtitles filter 烧录）
+    ├── [LOCAL: FFmpeg] AudioMixingService（amix BGM 混音）
+    └── [LOCAL: FFmpeg] PlatformAdaptationService（scale+pad） × 5 平台 ──► [LOCAL: DB] OutputVideo
+```
+
+---
+
+## 11. 安全设计
 
 | 关注点 | 方案 |
 |--------|------|

@@ -13,4 +13,5 @@ public class VideoUploadResponse {
     private Integer width;
     private Integer height;
     private VideoStatus status;
+    private boolean hasTranscript;
 }

@@ -19,4 +19,7 @@ export const aiApi = {
 
   selectCover: (projectId: number) =>
     client.post<Record<string, string>>(`/ai/select-cover/${projectId}`).then((r) => r.data),
+
+  detectScenes: (videoId: number) =>
+    client.post(`/ai/detect-scenes/${videoId}`),
 };

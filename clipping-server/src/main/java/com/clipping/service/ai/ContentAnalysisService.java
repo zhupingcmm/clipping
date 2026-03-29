@@ -70,21 +70,26 @@ public class ContentAnalysisService {
      */
     @Transactional
     public List<VideoSegment> detectHighlights(Long projectId) {
-        log.info("ContentAnalysisService: detecting highlights for project {}", projectId);
+        log.info("[HighlightDetection] ===== START projectId={} =====", projectId);
+        long totalStart = System.currentTimeMillis();
 
         List<SourceVideo> videos = sourceVideoRepository.findByProjectId(projectId);
+        log.info("[HighlightDetection] 项目共 {} 个视频", videos.size());
         List<VideoSegment> allHighlights = new ArrayList<>();
 
         for (SourceVideo video : videos) {
             if (video.getTranscript() == null || video.getTranscript().isBlank()) {
-                log.warn("Video {} has no transcript, skipping highlight detection", video.getId());
+                log.warn("[HighlightDetection] videoId={} 无转录文本，跳过高光检测（请先执行转录）", video.getId());
                 continue;
             }
+            log.info("[HighlightDetection] 处理 videoId={}, 转录文本: {} chars", video.getId(), video.getTranscript().length());
             List<VideoSegment> highlights = detectHighlightsForVideo(video);
+            log.info("[HighlightDetection] videoId={} 检测到 {} 个高光片段", video.getId(), highlights.size());
             allHighlights.addAll(highlights);
         }
 
-        log.info("ContentAnalysisService: detected {} highlights for project {}", allHighlights.size(), projectId);
+        log.info("[HighlightDetection] ===== DONE projectId={}, 合计 {} 个高光片段, 总耗时: {} ms =====",
+                projectId, allHighlights.size(), System.currentTimeMillis() - totalStart);
         return allHighlights;
     }
 
@@ -95,11 +100,17 @@ public class ContentAnalysisService {
                 video.getDurationMs() != null ? video.getDurationMs() : 0
         );
 
+        log.info("[HighlightDetection] 调用 GPT, videoId={}, prompt 长度: {} chars", video.getId(), userPrompt.length());
+        long gptStart = System.currentTimeMillis();
         try {
             String response = openAiClient.chatComplete(HIGHLIGHT_SYSTEM_PROMPT, userPrompt);
+            log.info("[HighlightDetection] GPT 返回, videoId={}, 耗时: {} ms, 响应长度: {} chars",
+                    video.getId(), System.currentTimeMillis() - gptStart, response.length());
+            log.debug("[HighlightDetection] GPT 原始响应: {}", response);
             return parseAndSaveHighlights(response, video.getId());
         } catch (IOException e) {
-            log.error("GPT highlight detection failed for video {}", video.getId(), e);
+            log.error("[HighlightDetection] GPT 调用失败, videoId={}, 耗时: {} ms, 错误: {}",
+                    video.getId(), System.currentTimeMillis() - gptStart, e.getMessage(), e);
             throw new RuntimeException("Highlight detection failed: " + e.getMessage(), e);
         }
     }
@@ -111,6 +122,7 @@ public class ContentAnalysisService {
                 .replaceFirst("\\s*```$", "");
 
         JsonArray array = JsonParser.parseString(json).getAsJsonArray();
+        log.info("[HighlightDetection] 解析到 {} 个片段, sourceVideoId={}", array.size(), sourceVideoId);
         List<VideoSegment> segments = new ArrayList<>();
 
         for (int i = 0; i < array.size(); i++) {
@@ -119,6 +131,9 @@ public class ContentAnalysisService {
             long endMs = item.get("end_ms").getAsLong();
             double score = item.has("score") ? item.get("score").getAsDouble() : 0.8;
             String reason = item.has("reason") ? item.get("reason").getAsString() : "";
+
+            log.info("[HighlightDetection]   片段[{}]: {}-{} ms, score={}, reason={}",
+                    i, startMs, endMs, String.format("%.2f", score), reason);
 
             VideoSegment segment = VideoSegment.builder()
                     .sourceVideoId(sourceVideoId)
@@ -133,6 +148,7 @@ public class ContentAnalysisService {
 
             segments.add(segmentRepository.save(segment));
         }
+        log.info("[HighlightDetection] 片段持久化完成, sourceVideoId={}, 共 {} 条", sourceVideoId, segments.size());
         return segments;
     }
 
@@ -144,8 +160,12 @@ public class ContentAnalysisService {
      * @return generated title string
      */
     public String generateTitle(Long projectId, Platform platform) {
-        log.info("ContentAnalysisService: generating title for project {} on {}", projectId, platform);
-        return generateMetadata(projectId, platform).get("title");
+        log.info("[TitleGeneration] ===== START projectId={}, platform={} =====", projectId, platform);
+        long start = System.currentTimeMillis();
+        String title = generateMetadata(projectId, platform).get("title");
+        log.info("[TitleGeneration] ===== DONE projectId={}, platform={}, 耗时: {} ms, 标题: [{}] =====",
+                projectId, platform, System.currentTimeMillis() - start, title);
+        return title;
     }
 
     /**
@@ -156,8 +176,12 @@ public class ContentAnalysisService {
      * @return generated description string
      */
     public String generateDescription(Long projectId, Platform platform) {
-        log.info("ContentAnalysisService: generating description for project {} on {}", projectId, platform);
-        return generateMetadata(projectId, platform).get("description");
+        log.info("[DescriptionGeneration] ===== START projectId={}, platform={} =====", projectId, platform);
+        long start = System.currentTimeMillis();
+        String desc = generateMetadata(projectId, platform).get("description");
+        log.info("[DescriptionGeneration] ===== DONE projectId={}, platform={}, 耗时: {} ms, 描述长度: {} chars =====",
+                projectId, platform, System.currentTimeMillis() - start, desc != null ? desc.length() : 0);
+        return desc;
     }
 
     /**
@@ -168,13 +192,16 @@ public class ContentAnalysisService {
      * @return list of tag strings
      */
     public List<String> generateTags(Long projectId, Platform platform) {
-        log.info("ContentAnalysisService: generating tags for project {} on {}", projectId, platform);
+        log.info("[TagGeneration] ===== START projectId={}, platform={} =====", projectId, platform);
+        long start = System.currentTimeMillis();
         String tagsJson = generateMetadata(projectId, platform).get("tagsJson");
         List<String> tags = new ArrayList<>();
         if (tagsJson != null) {
             JsonArray arr = JsonParser.parseString(tagsJson).getAsJsonArray();
             arr.forEach(e -> tags.add(e.getAsString()));
         }
+        log.info("[TagGeneration] ===== DONE projectId={}, platform={}, 耗时: {} ms, 标签: {} =====",
+                projectId, platform, System.currentTimeMillis() - start, tags);
         return tags;
     }
 
@@ -184,41 +211,59 @@ public class ContentAnalysisService {
      */
     private java.util.Map<String, String> generateMetadata(Long projectId, Platform platform) {
         String transcript = aggregateTranscript(projectId);
+        log.info("[MetadataGeneration] projectId={}, platform={}, 转录文本合计: {} chars",
+                projectId, platform, transcript.length());
 
         String userPrompt = String.format(
                 "Platform: %s\nTranscript:\n%s",
                 platform.name(), transcript
         );
 
+        log.info("[MetadataGeneration] 调用 GPT, prompt 长度: {} chars", userPrompt.length());
+        long gptStart = System.currentTimeMillis();
         try {
             String response = openAiClient.chatComplete(METADATA_SYSTEM_PROMPT, userPrompt);
+            log.info("[MetadataGeneration] GPT 返回, 耗时: {} ms, 响应长度: {} chars",
+                    System.currentTimeMillis() - gptStart, response.length());
+            log.debug("[MetadataGeneration] GPT 原始响应: {}", response);
+
             String json = response.trim()
                     .replaceFirst("^```(?:json)?\\s*", "")
                     .replaceFirst("\\s*```$", "");
 
             JsonObject obj = JsonParser.parseString(json).getAsJsonObject();
-            return java.util.Map.of(
-                    "title", obj.has("title") ? obj.get("title").getAsString() : "",
-                    "description", obj.has("description") ? obj.get("description").getAsString() : "",
-                    "tagsJson", obj.has("tags") ? obj.getAsJsonArray("tags").toString() : "[]"
-            );
+            String title = obj.has("title") ? obj.get("title").getAsString() : "";
+            String description = obj.has("description") ? obj.get("description").getAsString() : "";
+            String tagsJson = obj.has("tags") ? obj.getAsJsonArray("tags").toString() : "[]";
+            log.info("[MetadataGeneration] 解析结果: title=[{}], description={} chars, tags={}",
+                    title, description.length(), tagsJson);
+            return java.util.Map.of("title", title, "description", description, "tagsJson", tagsJson);
         } catch (IOException e) {
-            log.error("GPT metadata generation failed for project {} / {}", projectId, platform, e);
+            log.error("[MetadataGeneration] GPT 调用失败, projectId={}, platform={}, 耗时: {} ms, 错误: {}",
+                    projectId, platform, System.currentTimeMillis() - gptStart, e.getMessage(), e);
             throw new RuntimeException("Metadata generation failed: " + e.getMessage(), e);
         }
     }
 
     private String aggregateTranscript(Long projectId) {
         List<SourceVideo> videos = sourceVideoRepository.findByProjectId(projectId);
+        log.debug("[MetadataGeneration] 汇总转录文本, 项目 {} 共 {} 个视频", projectId, videos.size());
         StringBuilder sb = new StringBuilder();
+        int withTranscript = 0;
         for (SourceVideo v : videos) {
             if (v.getTranscript() != null && !v.getTranscript().isBlank()) {
                 sb.append(v.getTranscript()).append("\n");
+                withTranscript++;
+            } else {
+                log.warn("[MetadataGeneration] videoId={} 无转录文本，已跳过", v.getId());
             }
         }
         if (sb.isEmpty()) {
+            log.error("[MetadataGeneration] projectId={} 下所有视频均无转录文本", projectId);
             throw new IllegalStateException("No transcripts found for project " + projectId + ". Run transcription first.");
         }
+        log.debug("[MetadataGeneration] 有效转录视频: {}/{}, 合并后总长度: {} chars",
+                withTranscript, videos.size(), sb.length());
         return sb.toString().trim();
     }
 }

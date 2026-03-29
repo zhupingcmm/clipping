@@ -72,6 +72,27 @@ public class VideoController {
                 .body(region);
     }
 
+    /**
+     * Returns the WebVTT subtitle file for the video's transcript.
+     * 404 if no transcript has been generated yet.
+     */
+    @GetMapping(value = "/{videoId}/subtitle", produces = "text/vtt;charset=UTF-8")
+    public ResponseEntity<String> subtitle(@PathVariable Long projectId,
+                                            @PathVariable Long videoId) {
+        try {
+            String vtt = videoService.getSubtitleVtt(videoId);
+            return ResponseEntity.ok()
+                    .header(HttpHeaders.CONTENT_DISPOSITION, "inline")
+                    .header(HttpHeaders.CACHE_CONTROL, "no-cache")
+                    .body(vtt);
+        } catch (RuntimeException e) {
+            if ("NO_TRANSCRIPT".equals(e.getMessage())) {
+                return ResponseEntity.notFound().build();
+            }
+            throw e;
+        }
+    }
+
     @PostMapping("/{videoId}/analyze")
     public ResponseEntity<Map<String, String>> analyze(@PathVariable Long projectId,
                                                         @PathVariable Long videoId) {

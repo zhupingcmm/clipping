@@ -53,39 +53,65 @@ public class TranscriptionService {
      */
     @Transactional
     public String transcribe(Long videoId) {
-        log.info("TranscriptionService: transcribing video {}", videoId);
+        log.info("[Transcription] ===== START videoId={} =====", videoId);
+        long totalStart = System.currentTimeMillis();
 
         SourceVideo video = sourceVideoRepository.findById(videoId)
                 .orElseThrow(() -> new IllegalArgumentException("SourceVideo not found: " + videoId));
+        log.info("[Transcription] 视频文件: {}, 时长: {} ms", video.getFilePath(), video.getDurationMs());
 
         // Extract audio to a temp MP3 file
         Path audioFile = storageConfig.getTempPath()
                 .resolve("audio_" + videoId + "_" + System.currentTimeMillis() + ".mp3");
+        log.info("[Transcription] Step 1/4 提取音频 -> {}", audioFile);
+        long audioStart = System.currentTimeMillis();
         extractAudio(video.getFilePath(), audioFile.toString());
+        long audioSizeBytes = audioFile.toFile().length();
+        log.info("[Transcription] Step 1/4 音频提取完成, 耗时: {} ms, 文件大小: {} KB",
+                System.currentTimeMillis() - audioStart, audioSizeBytes / 1024);
 
         try {
             // Call Whisper API
+            log.info("[Transcription] Step 2/4 调用 Whisper API, 文件: {}, 大小: {} KB",
+                    audioFile.getFileName(), audioSizeBytes / 1024);
+            long whisperStart = System.currentTimeMillis();
             String whisperJson = openAiClient.transcribeAudio(audioFile.toFile());
+            log.info("[Transcription] Step 2/4 Whisper API 返回, 耗时: {} ms, 响应长度: {} chars",
+                    System.currentTimeMillis() - whisperStart, whisperJson.length());
 
             // Parse response
+            log.info("[Transcription] Step 3/4 解析 Whisper 响应");
             JsonObject response = JsonParser.parseString(whisperJson).getAsJsonObject();
             String transcript = response.get("text").getAsString().trim();
-            String srtContent = buildSrt(response.getAsJsonArray("segments"));
+            JsonArray segments = response.getAsJsonArray("segments");
+            int segmentCount = segments != null ? segments.size() : 0;
+            log.info("[Transcription] Step 3/4 解析完成, 转录文本: {} chars, 时间戳分段: {} 条",
+                    transcript.length(), segmentCount);
+            log.debug("[Transcription] 转录内容预览: {}...",
+                    transcript.length() > 100 ? transcript.substring(0, 100) : transcript);
+
+            log.info("[Transcription] Step 4/4 生成 SRT 字幕并持久化");
+            String srtContent = buildSrt(segments);
+            int srtLines = srtContent.isEmpty() ? 0 : srtContent.split("\n\n").length;
 
             // Persist to DB
             video.setTranscript(transcript);
             video.setTranscriptSrt(srtContent);
             sourceVideoRepository.save(video);
+            log.info("[Transcription] Step 4/4 SRT 已保存, 共 {} 条字幕", srtLines);
 
-            log.info("TranscriptionService: completed transcription for video {}, {} chars", videoId, transcript.length());
+            log.info("[Transcription] ===== DONE videoId={}, 总耗时: {} ms =====",
+                    videoId, System.currentTimeMillis() - totalStart);
             return transcript;
 
         } catch (IOException e) {
-            log.error("TranscriptionService: Whisper API call failed for video {}", videoId, e);
+            log.error("[Transcription] ===== FAILED videoId={}, 耗时: {} ms, 错误: {} =====",
+                    videoId, System.currentTimeMillis() - totalStart, e.getMessage(), e);
             throw new RuntimeException("Transcription failed: " + e.getMessage(), e);
         } finally {
             try {
                 Files.deleteIfExists(audioFile);
+                log.debug("[Transcription] 临时音频文件已清理: {}", audioFile);
             } catch (IOException ignored) {
             }
         }
@@ -107,10 +133,13 @@ public class TranscriptionService {
         cmd.add("2");             // VBR quality ~190 kbps
         cmd.add(audioOutputPath);
 
+        log.debug("[Transcription] FFmpeg 命令: {}", String.join(" ", cmd));
         var result = ffmpegExecutor.execute(cmd);
         if (!result.isSuccess()) {
+            log.error("[Transcription] FFmpeg 音频提取失败, stderr:\n{}", result.getStderr());
             throw new RuntimeException("FFmpeg audio extraction failed: " + result.getStderr());
         }
+        log.debug("[Transcription] FFmpeg 音频提取 stdout: {}", result.getStderr());
     }
 
     /**

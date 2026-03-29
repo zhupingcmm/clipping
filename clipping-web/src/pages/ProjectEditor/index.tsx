@@ -31,6 +31,8 @@ const ProjectEditor: React.FC = () => {
   const [segments, setSegments] = useState<SegmentDTO[]>([]);
   const [selectedVideoId, setSelectedVideoId] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
+  // Incremented after transcription to force the subtitle track to reload
+  const [subtitleVersion, setSubtitleVersion] = useState(0);
 
   const fetchProject = async () => {
     try {
@@ -76,6 +78,7 @@ const ProjectEditor: React.FC = () => {
   useEffect(() => {
     if (selectedVideoId) {
       fetchSegments();
+      setSubtitleVersion(0); // reset so we probe fresh when transcription hasn't run yet
     }
   }, [selectedVideoId]);
 
@@ -172,7 +175,7 @@ const ProjectEditor: React.FC = () => {
         {/* Center: Player + Timeline */}
         <Col span={14}>
           {selectedVideoId ? (
-            <VideoPlayer projectId={projectId} videoId={selectedVideoId} />
+            <VideoPlayer projectId={projectId} videoId={selectedVideoId} subtitleVersion={subtitleVersion} />
           ) : (
             <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#000', color: '#666' }}>
               请先上传或选择视频
@@ -193,7 +196,9 @@ const ProjectEditor: React.FC = () => {
             <AiControlPanel
               projectId={projectId}
               videoId={selectedVideoId}
+              hasTranscript={videos.find((v) => v.id === selectedVideoId)?.hasTranscript ?? false}
               onActionComplete={() => { fetchSegments(); fetchVideos(); }}
+              onTranscribeComplete={() => setSubtitleVersion((v) => v + 1)}
             />
             <EditConfigPanel projectId={projectId} />
             <OutputPreviewPanel projectId={projectId} />

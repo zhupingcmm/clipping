@@ -1,21 +1,26 @@
 package com.clipping.client;
 
-import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
+import com.openai.client.OpenAIClient;
+import com.openai.client.okhttp.OpenAIOkHttpClient;
+import com.openai.models.audio.AudioResponseFormat;
+import com.openai.models.audio.transcriptions.TranscriptionCreateParams;
+import com.openai.models.audio.transcriptions.TranscriptionCreateResponse;
+import com.openai.models.audio.transcriptions.TranscriptionSegment;
+import com.openai.models.audio.transcriptions.TranscriptionVerbose;
+import com.openai.models.chat.completions.ChatCompletion;
+import com.openai.models.chat.completions.ChatCompletionCreateParams;
+import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
-import okhttp3.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.io.File;
 import java.io.IOException;
-import java.util.concurrent.TimeUnit;
 
 /**
- * HTTP client for OpenAI APIs (Whisper transcription and GPT chat completion).
- * Requires OPENAI_API_KEY environment variable to be set.
+ * OpenAI client backed entirely by the official com.openai:openai-java SDK.
  */
 @Slf4j
 @Component
@@ -36,100 +41,108 @@ public class OpenAiClient {
     @Value("${clipping.ai.whisper.language:zh}")
     private String whisperLanguage;
 
-    private final OkHttpClient httpClient = new OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(300, TimeUnit.SECONDS)
-            .writeTimeout(300, TimeUnit.SECONDS)
-            .build();
+    private OpenAIClient sdkClient;
 
-    private final Gson gson = new Gson();
 
-    /**
-     * Transcribes an audio/video file via Whisper API.
-     * Returns the raw verbose_json response body (includes text + segments with timestamps).
-     *
-     * @param audioFile local audio/video file to transcribe
-     * @return raw JSON string from Whisper API
-     * @throws IOException          on HTTP error
-     * @throws IllegalStateException if API key is not configured
-     */
-    public String transcribeAudio(File audioFile) throws IOException {
-        requireApiKey();
-
-        RequestBody requestBody = new MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("file", audioFile.getName(),
-                        RequestBody.create(audioFile, MediaType.parse("audio/mpeg")))
-                .addFormDataPart("model", whisperModel)
-                .addFormDataPart("language", whisperLanguage)
-                .addFormDataPart("response_format", "verbose_json")
-                .build();
-
-        Request request = new Request.Builder()
-                .url(baseUrl + "/audio/transcriptions")
-                .header("Authorization", "Bearer " + apiKey)
-                .post(requestBody)
-                .build();
-
-        log.info("Calling Whisper API for file: {}", audioFile.getName());
-        try (Response response = httpClient.newCall(request).execute()) {
-            String body = response.body() != null ? response.body().string() : "";
-            if (!response.isSuccessful()) {
-                throw new IOException("Whisper API error " + response.code() + ": " + body);
-            }
-            return body;
+    @PostConstruct
+    void init() {
+        if (isConfigured()) {
+            sdkClient = OpenAIOkHttpClient.builder()
+                    .apiKey(apiKey)
+                    .baseUrl(baseUrl)
+                    .build();
+            log.info("[OpenAI] SDK 初始化完成: baseUrl={}, model={}, whisperModel={}",
+                    baseUrl, model, whisperModel);
+        } else {
+            log.warn("[OpenAI] API key 未配置，AI 功能不可用");
         }
     }
 
     /**
-     * Sends a chat completion request to the configured GPT model.
-     *
-     * @param systemPrompt the system message defining GPT's role/instructions
-     * @param userContent  the user message (e.g. transcript or analysis request)
-     * @return the assistant's reply content string
-     * @throws IOException          on HTTP error
-     * @throws IllegalStateException if API key is not configured
+     * Sends a chat completion request via the official SDK.
      */
     public String chatComplete(String systemPrompt, String userContent) throws IOException {
         requireApiKey();
 
-        JsonObject body = new JsonObject();
-        body.addProperty("model", model);
-        body.addProperty("temperature", 0.7);
+        log.info("[OpenAI] GPT 请求: model={}, systemPrompt={} chars, userContent={} chars",
+                model, systemPrompt.length(), userContent.length());
+        long start = System.currentTimeMillis();
 
-        JsonArray messages = new JsonArray();
-        JsonObject systemMsg = new JsonObject();
-        systemMsg.addProperty("role", "system");
-        systemMsg.addProperty("content", systemPrompt);
-        messages.add(systemMsg);
-
-        JsonObject userMsg = new JsonObject();
-        userMsg.addProperty("role", "user");
-        userMsg.addProperty("content", userContent);
-        messages.add(userMsg);
-
-        body.add("messages", messages);
-
-        String jsonBody = gson.toJson(body);
-
-        Request request = new Request.Builder()
-                .url(baseUrl + "/chat/completions")
-                .header("Authorization", "Bearer " + apiKey)
-                .header("Content-Type", "application/json")
-                .post(RequestBody.create(jsonBody, MediaType.parse("application/json")))
+        ChatCompletionCreateParams params = ChatCompletionCreateParams.builder()
+                .model(model)
+                .addSystemMessage(systemPrompt)
+                .addUserMessage(userContent)
+                .temperature(0.7)
                 .build();
 
-        log.info("Calling GPT API, model={}, prompt_length={}", model, userContent.length());
-        try (Response response = httpClient.newCall(request).execute()) {
-            String responseBody = response.body() != null ? response.body().string() : "";
-            if (!response.isSuccessful()) {
-                throw new IOException("GPT API error " + response.code() + ": " + responseBody);
-            }
-            JsonObject json = JsonParser.parseString(responseBody).getAsJsonObject();
-            return json.getAsJsonArray("choices")
-                    .get(0).getAsJsonObject()
-                    .getAsJsonObject("message")
-                    .get("content").getAsString();
+        try {
+            ChatCompletion completion = sdkClient.chat().completions().create(params);
+            long elapsed = System.currentTimeMillis() - start;
+            String content = completion.choices().get(0).message().content().orElse("");
+
+            completion.usage().ifPresentOrElse(
+                    usage -> log.info("[OpenAI] GPT 响应成功: 耗时={} ms, 回复={} chars, tokens(prompt={}, completion={}, total={})",
+                            elapsed, content.length(),
+                            usage.promptTokens(), usage.completionTokens(), usage.totalTokens()),
+                    () -> log.info("[OpenAI] GPT 响应成功: 耗时={} ms, 回复={} chars", elapsed, content.length())
+            );
+
+            return content;
+        } catch (Exception e) {
+            long elapsed = System.currentTimeMillis() - start;
+            log.error("[OpenAI] GPT 请求失败: 耗时={} ms, error={}", elapsed, e.getMessage(), e);
+            throw new IOException("GPT API error: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Transcribes an audio file via Whisper using the official SDK.
+     * Returns a verbose_json-compatible JSON string with {@code text} and {@code segments},
+     * matching what {@link com.clipping.service.ai.TranscriptionService} expects.
+     */
+    public String transcribeAudio(File audioFile) throws IOException {
+        requireApiKey();
+
+        log.info("[OpenAI] Whisper 请求: file={}, size={} KB, model={}, language={}",
+                audioFile.getName(), audioFile.length() / 1024, whisperModel, whisperLanguage);
+        long start = System.currentTimeMillis();
+
+        TranscriptionCreateParams params = TranscriptionCreateParams.builder()
+                .file(audioFile.toPath())
+                .model(whisperModel)
+                .language(whisperLanguage)
+                .responseFormat(AudioResponseFormat.VERBOSE_JSON)
+                .build();
+
+        try {
+            TranscriptionCreateResponse response = sdkClient.audio().transcriptions().create(params);
+            TranscriptionVerbose transcription = response.asVerbose();
+            long elapsed = System.currentTimeMillis() - start;
+
+            // Reconstruct JSON compatible with TranscriptionService parser
+            JsonObject json = new JsonObject();
+            json.addProperty("text", transcription.text());
+
+            JsonArray segmentsArray = new JsonArray();
+            transcription.segments().ifPresent(segs -> {
+                for (TranscriptionSegment seg : segs) {
+                    JsonObject s = new JsonObject();
+                    s.addProperty("start", seg.start());
+                    s.addProperty("end", seg.end());
+                    s.addProperty("text", seg.text());
+                    segmentsArray.add(s);
+                }
+            });
+            json.add("segments", segmentsArray);
+
+            log.info("[OpenAI] Whisper 响应成功: 耗时={} ms, 转录={} chars, segments={}",
+                    elapsed, transcription.text().length(), segmentsArray.size());
+
+            return json.toString();
+        } catch (Exception e) {
+            long elapsed = System.currentTimeMillis() - start;
+            log.error("[OpenAI] Whisper 请求失败: 耗时={} ms, error={}", elapsed, e.getMessage(), e);
+            throw new IOException("Whisper API error: " + e.getMessage(), e);
         }
     }
 
@@ -139,7 +152,7 @@ public class OpenAiClient {
 
     private void requireApiKey() {
         if (!isConfigured()) {
-            throw new IllegalStateException("OPENAI_API_KEY is not configured. Set the OPENAI_API_KEY environment variable.");
+            throw new IllegalStateException("OPENAI_API_KEY is not configured. Set clipping.ai.openai.api-key.");
         }
     }
 }

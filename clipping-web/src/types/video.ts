@@ -21,6 +21,7 @@ export interface VideoUploadResponse {
   width: number;
   height: number;
   status: VideoStatus;
+  hasTranscript: boolean;
 }
 
 export interface SegmentDTO {

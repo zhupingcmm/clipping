@@ -142,6 +142,25 @@ public class VideoService {
         return Path.of(video.getFilePath());
     }
 
+    /**
+     * Returns the transcript SRT converted to WebVTT format.
+     * Throws {@link RuntimeException} with 404 hint when no transcript exists yet.
+     */
+    public String getSubtitleVtt(Long videoId) {
+        SourceVideo video = sourceVideoRepository.findById(videoId)
+                .orElseThrow(() -> new RuntimeException("Video not found: " + videoId));
+        if (video.getTranscriptSrt() == null || video.getTranscriptSrt().isBlank()) {
+            throw new RuntimeException("NO_TRANSCRIPT");
+        }
+        return srtToVtt(video.getTranscriptSrt());
+    }
+
+    /** Converts SRT format to WebVTT (HTML5 &lt;track&gt; compatible). */
+    private String srtToVtt(String srt) {
+        // WebVTT uses "." as millisecond separator instead of SRT's ","
+        return "WEBVTT\n\n" + srt.replace(",", ".");
+    }
+
     private VideoUploadResponse toResponse(SourceVideo video) {
         VideoUploadResponse response = new VideoUploadResponse();
         response.setId(video.getId());
@@ -152,6 +171,7 @@ public class VideoService {
         response.setWidth(video.getWidth());
         response.setHeight(video.getHeight());
         response.setStatus(video.getStatus());
+        response.setHasTranscript(video.getTranscript() != null && !video.getTranscript().isBlank());
         return response;
     }
 }

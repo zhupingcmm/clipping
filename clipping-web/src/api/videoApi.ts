@@ -27,6 +27,9 @@ export const videoApi = {
   getStreamUrl: (projectId: number, videoId: number) =>
     `/api/projects/${projectId}/videos/${videoId}/stream`,
 
+  getSubtitleUrl: (projectId: number, videoId: number, version = 0) =>
+    `/api/projects/${projectId}/videos/${videoId}/subtitle?v=${version}`,
+
   analyze: (projectId: number, videoId: number) =>
     client
       .post<Record<string, string>>(`/projects/${projectId}/videos/${videoId}/analyze`)
